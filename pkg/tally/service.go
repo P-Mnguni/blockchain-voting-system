@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/blockchain-voting-system/pkg/crypto/elgamal"
+	"github.com/blockchain-voting-system/pkg/crypto/shamir_scalar"
 	"github.com/blockchain-voting-system/pkg/crypto/zkproofs"
 	"github.com/blockchain-voting-system/pkg/fabricclient"
 	"github.com/blockchain-voting-system/pkg/keyceremony"
@@ -84,12 +85,28 @@ func (s *Service) Run(cfg Config) (*Result, error) {
 		passphrases[i] = cfg.PassphrasePrefix + keyholderIDFromPath(sharePaths[i])
 	}
 
-	// 4. Reconstruct private key
-	privateKey, err := reconstructKey(sharePaths, passphrases)
+	// 4. Reconstruct private scalar from shares (temporary bridge; 5A.1e
+	//    replaces this with true threshold decryption)
+	grp, err := keyceremony.LoadCeremonyGroup(cfg.CeremonyDir)
 	if err != nil {
-		return nil, fmt.Errorf("reconstruct key: %w", err)
+		return nil, fmt.Errorf("load ceremony group: %w", err)
 	}
-	privateKey.PublicKey = *publicKey
+	scalarShares := make([]*shamir_scalar.Share, len(sharePaths))
+	for i, path := range sharePaths {
+		share, _, _, err := keyceremony.LoadScalarShare(path, passphrases[i])
+		if err != nil {
+			return nil, fmt.Errorf("load share %d: %w", i, err)
+		}
+		scalarShares[i] = share
+	}
+	x, err := keyceremony.ReconstructScalar(scalarShares, grp.Q)
+	if err != nil {
+		return nil, fmt.Errorf("reconstruct scalar: %w", err)
+	}
+	privateKey := &elgamal.PrivateKey{
+		PublicKey: *publicKey,
+		X:         x,
+	}
 	log.Printf("[tally] reconstructed private key from %d shares", len(sharePaths))
 
 	// 5. Decrypt per-candidate sums
@@ -183,15 +200,6 @@ func fetchEncryptedTally(fab fabricclient.Client, electionID string) (*encrypted
 			len(t.Candidates), len(t.C1s), len(t.C2s))
 	}
 	return &t, nil
-}
-
-func reconstructKey(sharePaths, passphrases []string) (*elgamal.PrivateKey, error) {
-	// Load first share to get outputLen
-	_, outLen, err := keyceremony.LoadShare(sharePaths[0], passphrases[0])
-	if err != nil {
-		return nil, fmt.Errorf("load share[0]: %w", err)
-	}
-	return keyceremony.ReconstructPrivateKey(sharePaths, passphrases, outLen)
 }
 
 func parseCiphertext(c1s, c2s string) (*elgamal.Ciphertext, error) {

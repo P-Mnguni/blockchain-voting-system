@@ -2,156 +2,147 @@ package keyceremony
 
 import (
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/blockchain-voting-system/pkg/crypto/shamir"
+	"github.com/blockchain-voting-system/pkg/crypto/shamir_scalar"
 )
 
 // --- Happy path ---
 
-func TestSaveLoadShareRoundTrip(t *testing.T) {
+func TestSaveLoadScalarShareRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "test.share")
-	share := shamir.Share{ID: 3, Value: []byte{1, 2, 3, 4, 5}}
+	path := filepath.Join(dir, "keyholder-1.share")
 
-	if err := SaveShare(path, "keyholder-3", "correct horse", share, 6); err != nil {
-		t.Fatalf("SaveShare failed: %v", err)
+	share := &shamir_scalar.Share{
+		ID:    big.NewInt(1),
+		Value: mustBigInt("12345678901234567890"),
 	}
+	fingerprint := "abcdef1234567890"
 
-	loaded, outLen, err := LoadShare(path, "correct horse")
+	err := SaveScalarShare(
+		path, "keyholder-1", "correct horse",
+		CurveTypeSafePrime1024, share, fingerprint,
+	)
 	if err != nil {
-		t.Fatalf("LoadShare failed: %v", err)
+		t.Fatalf("SaveScalarShare failed: %v", err)
 	}
-	if loaded.ID != share.ID {
-		t.Errorf("share ID mismatch: got %d, want %d", loaded.ID, share.ID)
+
+	loaded, curveType, loadedFP, err := LoadScalarShare(path, "correct horse")
+	if err != nil {
+		t.Fatalf("LoadScalarShare failed: %v", err)
 	}
-	if string(loaded.Value) != string(share.Value) {
-		t.Errorf("share value mismatch: got %x, want %x", loaded.Value, share.Value)
+
+	if loaded.ID.Cmp(share.ID) != 0 {
+		t.Errorf("share ID mismatch: got %s, want %s", loaded.ID, share.ID)
 	}
-	if outLen != 6 {
-		t.Errorf("outputLen mismatch: got %d, want 6", outLen)
+	if loaded.Value.Cmp(share.Value) != 0 {
+		t.Errorf("share value mismatch: got %s, want %s", loaded.Value, share.Value)
+	}
+	if curveType != CurveTypeSafePrime1024 {
+		t.Errorf("curve type mismatch: got %s", curveType)
+	}
+	if loadedFP != fingerprint {
+		t.Errorf("fingerprint mismatch: got %s", loadedFP)
 	}
 }
 
-func TestSaveShareCreatesParentDirectory(t *testing.T) {
+func TestSaveScalarShareCreatesParentDirectory(t *testing.T) {
 	dir := t.TempDir()
-	nested := filepath.Join(dir, "a", "b", "c", "test.share")
-	share := shamir.Share{ID: 1, Value: []byte{42}}
+	nested := filepath.Join(dir, "a", "b", "c", "share.txt")
 
-	if err := SaveShare(nested, "keyholder-1", "pass", share, 2); err != nil {
-		t.Fatalf("SaveShare failed: %v", err)
+	share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(42)}
+	err := SaveScalarShare(nested, "kh-1", "pass", CurveTypeSafePrime1024, share, "fp")
+	if err != nil {
+		t.Fatalf("SaveScalarShare failed: %v", err)
 	}
 	if _, err := os.Stat(nested); err != nil {
 		t.Errorf("share file not created at nested path: %v", err)
 	}
 }
 
-func TestSaveShareOverwrites(t *testing.T) {
+func TestSaveScalarShareOverwrites(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "test.share")
+	path := filepath.Join(dir, "share")
 
-	first := shamir.Share{ID: 1, Value: []byte{1}}
-	if err := SaveShare(path, "kh-1", "pass", first, 2); err != nil {
+	first := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(100)}
+	if err := SaveScalarShare(path, "kh-1", "pass", CurveTypeSafePrime1024, first, "fp1"); err != nil {
 		t.Fatalf("first save failed: %v", err)
 	}
 
-	second := shamir.Share{ID: 2, Value: []byte{2, 3}}
-	if err := SaveShare(path, "kh-2", "pass", second, 3); err != nil {
+	second := &shamir_scalar.Share{ID: big.NewInt(2), Value: big.NewInt(200)}
+	if err := SaveScalarShare(path, "kh-2", "pass", CurveTypeSafePrime2048, second, "fp2"); err != nil {
 		t.Fatalf("second save failed: %v", err)
 	}
 
-	loaded, outLen, err := LoadShare(path, "pass")
+	loaded, curveType, fp, err := LoadScalarShare(path, "pass")
 	if err != nil {
-		t.Fatalf("LoadShare failed: %v", err)
+		t.Fatalf("LoadScalarShare failed: %v", err)
 	}
-	if loaded.ID != second.ID {
-		t.Errorf("overwrite didn't take effect: got ID %d", loaded.ID)
+	if loaded.ID.Cmp(second.ID) != 0 {
+		t.Errorf("overwrite didn't take effect: got ID %s", loaded.ID)
 	}
-	if outLen != 3 {
-		t.Errorf("overwrite didn't update outputLen: got %d", outLen)
+	if curveType != CurveTypeSafePrime2048 {
+		t.Errorf("curve type not updated: got %s", curveType)
+	}
+	if fp != "fp2" {
+		t.Errorf("fingerprint not updated: got %s", fp)
 	}
 }
 
 // --- Failure modes ---
 
-func TestLoadShareWrongPassphrase(t *testing.T) {
+func TestLoadScalarShareWrongPassphrase(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "test.share")
-	share := shamir.Share{ID: 1, Value: []byte{9, 9, 9}}
+	path := filepath.Join(dir, "share")
 
-	if err := SaveShare(path, "keyholder-1", "correct", share, 4); err != nil {
-		t.Fatalf("SaveShare failed: %v", err)
+	share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(42)}
+	if err := SaveScalarShare(path, "kh-1", "correct", CurveTypeSafePrime1024, share, "fp"); err != nil {
+		t.Fatalf("save failed: %v", err)
 	}
 
-	_, _, err := LoadShare(path, "wrong")
+	_, _, _, err := LoadScalarShare(path, "wrong")
 	if err == nil {
 		t.Fatal("expected error with wrong passphrase")
 	}
-	// AES-GCM decryption failure; error message should hint at passphrase.
 	if !strings.Contains(err.Error(), "passphrase") && !strings.Contains(err.Error(), "decrypt") {
 		t.Logf("error message: %v", err)
 	}
 }
 
-func TestLoadShareMissingFile(t *testing.T) {
-	_, _, err := LoadShare("/nonexistent/path/to/share", "pass")
+func TestLoadScalarShareMissingFile(t *testing.T) {
+	_, _, _, err := LoadScalarShare("/nonexistent/path/to/share", "pass")
 	if err == nil {
 		t.Fatal("expected error for missing file")
 	}
 }
 
-func TestLoadShareCorruptedFile(t *testing.T) {
+func TestLoadScalarShareCorruptedFile(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "corrupt.share")
+	path := filepath.Join(dir, "corrupt")
 
 	if err := os.WriteFile(path, []byte("not json at all"), 0o600); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
 
-	_, _, err := LoadShare(path, "any")
+	_, _, _, err := LoadScalarShare(path, "any")
 	if err == nil {
 		t.Fatal("expected error with corrupted JSON")
 	}
-	if !strings.Contains(err.Error(), "parse") && !strings.Contains(err.Error(), "record") {
-		t.Logf("error message: %v", err)
-	}
 }
 
-func TestLoadShareEmptyFile(t *testing.T) {
+func TestLoadScalarShareUnsupportedKDF(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "empty.share")
-
-	if err := os.WriteFile(path, []byte{}, 0o600); err != nil {
+	path := filepath.Join(dir, "bad")
+	body := `{"keyholderId":"x","kdf":"argon2id","iterations":1,"salt":"","nonce":"","ciphertext":"","curveType":"safeprime-1024","groupFingerprint":"fp"}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
 
-	_, _, err := LoadShare(path, "any")
-	if err == nil {
-		t.Fatal("expected error for empty file")
-	}
-}
-
-func TestLoadShareUnsupportedKDF(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "bad.share")
-
-	record := ShareRecord{
-		KeyholderID: "kh-1",
-		KDF:         "argon2id",
-		Iterations:  1,
-		Salt:        make([]byte, 16),
-		Nonce:       make([]byte, 12),
-		Ciphertext:  []byte{0, 1, 2},
-	}
-	data, _ := json.Marshal(record)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-
-	_, _, err := LoadShare(path, "any")
+	_, _, _, err := LoadScalarShare(path, "any")
 	if err == nil {
 		t.Fatal("expected error for unsupported KDF")
 	}
@@ -160,20 +151,39 @@ func TestLoadShareUnsupportedKDF(t *testing.T) {
 	}
 }
 
-func TestLoadShareTamperedCiphertext(t *testing.T) {
+func TestLoadScalarShareUnsupportedCurveType(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "test.share")
-	share := shamir.Share{ID: 5, Value: []byte{1, 2, 3}}
-
-	if err := SaveShare(path, "kh-5", "pass", share, 4); err != nil {
-		t.Fatalf("SaveShare failed: %v", err)
+	path := filepath.Join(dir, "bad")
+	body := `{"keyholderId":"x","kdf":"pbkdf2-sha256","iterations":1,"salt":"","nonce":"","ciphertext":"","curveType":"curve25519","groupFingerprint":"fp"}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write failed: %v", err)
 	}
 
-	// Read, tamper with ciphertext, write back.
+	_, _, _, err := LoadScalarShare(path, "any")
+	if err == nil {
+		t.Fatal("expected error for unsupported curve type")
+	}
+	if !strings.Contains(err.Error(), "curve") {
+		t.Errorf("error should mention curve type, got: %v", err)
+	}
+}
+
+func TestLoadScalarShareTamperedCiphertext(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "share")
+
+	share := &shamir_scalar.Share{ID: big.NewInt(5), Value: big.NewInt(999)}
+	if err := SaveScalarShare(path, "kh-5", "pass", CurveTypeSafePrime1024, share, "fp"); err != nil {
+		t.Fatalf("save failed: %v", err)
+	}
+
+	// Tamper with ciphertext
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read failed: %v", err)
 	}
+	// Find the ciphertext bytes and flip one bit
+	// (Simpler: unmarshal, mutate, remarshal)
 	var record ShareRecord
 	if err := json.Unmarshal(data, &record); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
@@ -184,49 +194,74 @@ func TestLoadShareTamperedCiphertext(t *testing.T) {
 		t.Fatalf("write failed: %v", err)
 	}
 
-	_, _, err = LoadShare(path, "pass")
+	_, _, _, err = LoadScalarShare(path, "pass")
 	if err == nil {
-		t.Fatal("expected error for tampered ciphertext (GCM auth tag should fail)")
+		t.Fatal("expected error for tampered ciphertext (GCM auth should fail)")
 	}
 }
 
-// --- File permission checks ---
+// --- Validation ---
 
-func TestSaveShareFilePermissions(t *testing.T) {
+func TestSaveScalarShareRejectsNilShare(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "share")
+	if err := SaveScalarShare(path, "kh", "pass", CurveTypeSafePrime1024, nil, "fp"); err == nil {
+		t.Error("nil share should fail")
+	}
+}
+
+func TestSaveScalarShareRejectsEmptyPassphrase(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "share")
+	share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(2)}
+	if err := SaveScalarShare(path, "kh", "", CurveTypeSafePrime1024, share, "fp"); err == nil {
+		t.Error("empty passphrase should fail")
+	}
+}
+
+func TestSaveScalarShareRejectsUnsupportedCurveType(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "share")
+	share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(2)}
+	if err := SaveScalarShare(path, "kh", "pass", "curve25519", share, "fp"); err == nil {
+		t.Error("unsupported curve type should fail on save")
+	}
+}
+
+// --- File permissions ---
+
+func TestSaveScalarShareFilePermissions(t *testing.T) {
 	if os.Getenv("CI") != "" {
-		t.Skip("skipping permission check in CI (running as root sometimes bypasses)")
+		t.Skip("skipping permission check in CI")
 	}
 
 	dir := t.TempDir()
-	path := filepath.Join(dir, "test.share")
-	share := shamir.Share{ID: 1, Value: []byte{1, 2, 3}}
-
-	if err := SaveShare(path, "kh-1", "pass", share, 4); err != nil {
-		t.Fatalf("SaveShare failed: %v", err)
+	path := filepath.Join(dir, "share")
+	share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(42)}
+	if err := SaveScalarShare(path, "kh", "pass", CurveTypeSafePrime1024, share, "fp"); err != nil {
+		t.Fatalf("save failed: %v", err)
 	}
 
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("stat failed: %v", err)
 	}
-	// Should be readable/writable by owner only.
 	mode := info.Mode().Perm()
 	if mode&0o077 != 0 {
 		t.Errorf("share file has overly permissive mode: %o (expected 0600)", mode)
 	}
 }
 
-// --- Encryption format checks ---
+// --- Encryption checks ---
 
-func TestSavedShareIsEncrypted(t *testing.T) {
+func TestSavedScalarShareIsEncrypted(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "test.share")
+	path := filepath.Join(dir, "share")
 
-	plainShareValue := []byte("this-is-the-secret-value")
-	share := shamir.Share{ID: 7, Value: plainShareValue}
-
-	if err := SaveShare(path, "kh-7", "pass", share, 32); err != nil {
-		t.Fatalf("SaveShare failed: %v", err)
+	secretValue, _ := new(big.Int).SetString("98765432109876543210", 10)
+	share := &shamir_scalar.Share{ID: big.NewInt(7), Value: secretValue}
+	if err := SaveScalarShare(path, "kh-7", "pass", CurveTypeSafePrime1024, share, "fp"); err != nil {
+		t.Fatalf("save failed: %v", err)
 	}
 
 	raw, err := os.ReadFile(path)
@@ -234,23 +269,23 @@ func TestSavedShareIsEncrypted(t *testing.T) {
 		t.Fatalf("read failed: %v", err)
 	}
 
-	// The raw share bytes should NOT appear in the file.
-	if strings.Contains(string(raw), string(plainShareValue)) {
+	// The plaintext share value should NOT appear in the raw file bytes
+	if strings.Contains(string(raw), secretValue.String()) {
 		t.Error("plaintext share value found in encrypted file — encryption is broken")
 	}
 }
 
 func TestDifferentSaltEachSave(t *testing.T) {
 	dir := t.TempDir()
-	share := shamir.Share{ID: 1, Value: []byte{1, 2, 3}}
+	share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(42)}
 
 	path1 := filepath.Join(dir, "s1.share")
 	path2 := filepath.Join(dir, "s2.share")
 
-	if err := SaveShare(path1, "kh-1", "samepass", share, 4); err != nil {
+	if err := SaveScalarShare(path1, "kh-1", "samepass", CurveTypeSafePrime1024, share, "fp"); err != nil {
 		t.Fatalf("save 1 failed: %v", err)
 	}
-	if err := SaveShare(path2, "kh-1", "samepass", share, 4); err != nil {
+	if err := SaveScalarShare(path2, "kh-1", "samepass", CurveTypeSafePrime1024, share, "fp"); err != nil {
 		t.Fatalf("save 2 failed: %v", err)
 	}
 
@@ -262,51 +297,63 @@ func TestDifferentSaltEachSave(t *testing.T) {
 	_ = json.Unmarshal(d2, &r2)
 
 	if string(r1.Salt) == string(r2.Salt) {
-		t.Error("salt is identical across two saves — randomness is broken")
+		t.Error("salt is identical across saves — randomness is broken")
 	}
 	if string(r1.Ciphertext) == string(r2.Ciphertext) {
-		t.Error("ciphertext is identical across two saves — nonce reuse or broken encryption")
+		t.Error("ciphertext identical across saves — nonce reuse or broken encryption")
 	}
 }
 
-// --- Round-trip of the record structure ---
+// --- findScalarShares ---
 
-func TestShareRecordJSONRoundTrip(t *testing.T) {
-	record := ShareRecord{
-		KeyholderID: "keyholder-1",
-		KDF:         "pbkdf2-sha256",
-		Iterations:  100000,
-		Salt:        []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-		Nonce:       []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
-		Ciphertext:  []byte{0xDE, 0xAD, 0xBE, 0xEF},
+func TestFindScalarShares(t *testing.T) {
+	dir := t.TempDir()
+
+	// Create a few share files and some noise
+	for _, name := range []string{"keyholder-1.share", "keyholder-2.share", "keyholder-3.share"} {
+		share := &shamir_scalar.Share{ID: big.NewInt(1), Value: big.NewInt(2)}
+		if err := SaveScalarShare(
+			filepath.Join(dir, name), "test", "pass",
+			CurveTypeSafePrime1024, share, "fp",
+		); err != nil {
+			t.Fatalf("save %s: %v", name, err)
+		}
 	}
 
-	data, err := json.Marshal(record)
+	// Noise: a non-share file
+	if err := os.WriteFile(filepath.Join(dir, "publickey.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatalf("noise file: %v", err)
+	}
+
+	paths, err := findScalarShares(dir)
 	if err != nil {
-		t.Fatalf("marshal failed: %v", err)
+		t.Fatalf("findScalarShares: %v", err)
 	}
+	if len(paths) != 3 {
+		t.Errorf("expected 3 shares, got %d", len(paths))
+	}
+	for i, p := range paths {
+		expected := filepath.Join(dir, "keyholder-"+itoa(i+1)+".share")
+		if p != expected {
+			t.Errorf("path %d: got %s, want %s", i, p, expected)
+		}
+	}
+}
 
-	var back ShareRecord
-	if err := json.Unmarshal(data, &back); err != nil {
-		t.Fatalf("unmarshal failed: %v", err)
+// itoa is a tiny helper to avoid importing strconv for one call.
+func itoa(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
 	}
+	return "10+" // not needed for our test sizes
+}
 
-	if back.KeyholderID != record.KeyholderID {
-		t.Error("KeyholderID mismatch")
+// mustBigInt parses a decimal string into a *big.Int, panicking on error.
+// Used only in tests with literal known-valid strings.
+func mustBigInt(s string) *big.Int {
+	n, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		panic("invalid bigint literal: " + s)
 	}
-	if back.KDF != record.KDF {
-		t.Error("KDF mismatch")
-	}
-	if back.Iterations != record.Iterations {
-		t.Error("Iterations mismatch")
-	}
-	if string(back.Salt) != string(record.Salt) {
-		t.Error("Salt mismatch")
-	}
-	if string(back.Nonce) != string(record.Nonce) {
-		t.Error("Nonce mismatch")
-	}
-	if string(back.Ciphertext) != string(record.Ciphertext) {
-		t.Error("Ciphertext mismatch")
-	}
+	return n
 }

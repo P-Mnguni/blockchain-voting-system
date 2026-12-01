@@ -10,6 +10,7 @@ import (
 
 	"github.com/blockchain-voting-system/pkg/client"
 	"github.com/blockchain-voting-system/pkg/crypto/elgamal"
+	"github.com/blockchain-voting-system/pkg/crypto/shamir_scalar"
 	"github.com/blockchain-voting-system/pkg/crypto/zkproofs"
 	"github.com/blockchain-voting-system/pkg/keyceremony"
 )
@@ -74,7 +75,8 @@ func TestProvisionTamperedElection(t *testing.T) {
 	// 6. Compute REAL sums: Alice=3, Bob=2
 	realSums := []int64{3, 2}
 
-	// 7. Reconstruct the private key to generate real proofs
+	// 7. Reconstruct the private scalar to generate real proofs
+	//    (temporary bridge; full rewrite in 5A.1e)
 	ceremonyDir := CeremonyDir(runID)
 	sharePaths, err := findShares(ceremonyDir)
 	if err != nil {
@@ -87,12 +89,34 @@ func TestProvisionTamperedElection(t *testing.T) {
 	passphrases := []string{
 		"dev-keyholder-1", "dev-keyholder-2", "dev-keyholder-3",
 	}
-	_, outLen, _ := keyceremony.LoadShare(sharePaths[0], passphrases[0])
-	sk, err := keyceremony.ReconstructPrivateKey(sharePaths, passphrases, outLen)
+
+	// Load the group parameters
+	grp, err := keyceremony.LoadCeremonyGroup(ceremonyDir)
 	if err != nil {
-		t.Fatalf("reconstruct key: %v", err)
+		t.Fatalf("load ceremony group: %v", err)
 	}
-	sk.PublicKey = *pubKey
+
+	// Load the 3 shares
+	scalarShares := make([]*shamir_scalar.Share, len(sharePaths))
+	for i, path := range sharePaths {
+		share, _, _, err := keyceremony.LoadScalarShare(path, passphrases[i])
+		if err != nil {
+			t.Fatalf("load share %d: %v", i, err)
+		}
+		scalarShares[i] = share
+	}
+
+	// Reconstruct x from 3 shares
+	x, err := keyceremony.ReconstructScalar(scalarShares, grp.Q)
+	if err != nil {
+		t.Fatalf("reconstruct scalar: %v", err)
+	}
+
+	// Build the private key for proof generation
+	sk := &elgamal.PrivateKey{
+		PublicKey: *pubKey,
+		X:         x,
+	}
 
 	// 8. Generate CORRECT ZK proofs for the real sums
 	realProofs := make([]*zkproofs.DecryptionProof, 2)

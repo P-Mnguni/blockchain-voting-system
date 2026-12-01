@@ -1,7 +1,9 @@
 package keyceremony
 
 import (
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -9,110 +11,140 @@ import (
 	"time"
 
 	"github.com/blockchain-voting-system/pkg/crypto/elgamal"
-	"github.com/blockchain-voting-system/pkg/crypto/shamir"
+	"github.com/blockchain-voting-system/pkg/crypto/shamir_scalar"
 )
 
 // Config controls a single trusted-dealer ceremony.
 type Config struct {
-	OutputDir        string
-	Threshold        int
-	Total            int
-	KeySizeBits      int
-	PassphrasePrefix string
+	OutputDir        string // where to write shares + public key + metadata
+	Threshold        int    // e.g. 3
+	Total            int    // e.g. 5
+	KeySizeBits      int    // safe prime size: 512 for tests, 1024/2048 for production
+	PassphrasePrefix string // e.g. "dev-keyholder-"
 }
 
 // Result describes what the ceremony produced.
 type Result struct {
 	PublicKey    *elgamal.PublicKey
-	SharePaths   []string // one per keyholder
+	Group        *elgamal.SafePrimeGroup
+	SharePaths   []string
 	KeyholderIDs []string
 	Threshold    int
 	Total        int
 }
 
-/*
-CeremonyMetadata is written to ceremony.json alongside the shares.
-It records the threshold and total so the tally service knows how many
-shares are required to reconstruct.
-*/
+// CeremonyMetadata is written to ceremony.json.
+//
+// It records the group parameters (p, q, g) and the threshold so the tally
+// service can reconstruct the group without needing a separate group file.
+// The private key is NEVER written here — it doesn't exist after the
+// ceremony returns.
 type CeremonyMetadata struct {
-	Threshold int   `json:"threshold"`
-	Total     int   `json:"total"`
-	CreatedAt int64 `json:"createdAt"`
+	Threshold        int    `json:"threshold"`
+	Total            int    `json:"total"`
+	KeySizeBits      int    `json:"keySizeBits"`
+	CurveType        string `json:"curveType"`
+	GroupFingerprint string `json:"groupFingerprint"`
+	P                string `json:"p"`
+	Q                string `json:"q"`
+	G                string `json:"g"`
+	CreatedAt        int64  `json:"createdAt"`
 }
 
-/*
-RunTrustedDealer generates an ElGamal keypair, splits the private scalar into
-shares, encrypts them, and writes everything to disk.
-
-The private key exists in this process's memory only transiently. After Run
-returns, the caller has no access to it.
-*/
+// RunTrustedDealer generates a safe prime group, an ElGamal keypair over it,
+// and shares of the private scalar.
+//
+// The private key x exists only transiently inside this function. It is:
+//  1. Generated as a random scalar in [1, Q-1]
+//  2. Split into Shamir shares over Z_Q
+//  3. Encrypted to disk (each share with its own passphrase)
+//  4. Dropped when this function returns
+//
+// No caller ever has access to x. This is a "trusted dealer" model: the
+// dealer briefly had x in memory, but did not store it and does not return
+// it. Production replaces this with a distributed key generation protocol
+// where no single party ever has x, even transiently.
 func RunTrustedDealer(cfg Config) (*Result, error) {
 	if cfg.OutputDir == "" {
-		return nil, fmt.Errorf("output directory is required")
+		return nil, errors.New("output directory is required")
 	}
 	if cfg.Threshold < 2 || cfg.Threshold > cfg.Total {
-		return nil, fmt.Errorf("threshold must be in [2, total]")
+		return nil, errors.New("threshold must be in [2, total]")
 	}
 	if cfg.KeySizeBits == 0 {
-		cfg.KeySizeBits = 2048
+		cfg.KeySizeBits = 1024
+	}
+	if cfg.KeySizeBits < 512 || cfg.KeySizeBits%2 != 0 {
+		return nil, errors.New("KeySizeBits must be >= 512 and even")
 	}
 	if cfg.PassphrasePrefix == "" {
-		return nil, fmt.Errorf("passphrase prefix is required")
+		return nil, errors.New("passphrase prefix is required")
 	}
 
-	// 1. Generate the ElGamal keypair.
-	sk, err := elgamal.NewElGamal(cfg.KeySizeBits)
+	curveType := curveTypeForBits(cfg.KeySizeBits)
+
+	// 1. Generate safe prime group (p = 2q+1, g has order q)
+	grp, err := elgamal.GenerateSafePrimeGroup(cfg.KeySizeBits)
 	if err != nil {
-		return nil, fmt.Errorf("generate keypair: %w", err)
+		return nil, fmt.Errorf("generate safe prime group: %w", err)
 	}
 
-	// 2. Split the private scalar (sk.X) into shares.
-	shares, outputLen, err := shamir.SplitScalar(sk.X, cfg.Total, cfg.Threshold)
+	// 2. Generate private scalar x in [1, Q-1]
+	x, err := randomScalar(grp.Q)
+	if err != nil {
+		return nil, fmt.Errorf("generate private scalar: %w", err)
+	}
+
+	// 3. Compute public key y = g^x mod p
+	sk := elgamal.PrivateKeyFromGroup(grp, x)
+
+	// 4. Split x into Shamir shares over Z_Q
+	shares, err := shamir_scalar.Split(x, cfg.Total, cfg.Threshold, grp.Q)
 	if err != nil {
 		return nil, fmt.Errorf("split scalar: %w", err)
 	}
 
-	// 3. Write shares to disk, encrypted with per-keyholder passphrases.
+	// 5. Write encrypted shares to disk
 	if err := os.MkdirAll(cfg.OutputDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create output dir: %w", err)
 	}
 
+	fingerprint := grp.Fingerprint()
 	sharePaths := make([]string, len(shares))
 	keyholderIDs := make([]string, len(shares))
-	for i, share := range shares {
+	for i := range shares {
 		id := fmt.Sprintf("keyholder-%d", i+1)
 		keyholderIDs[i] = id
 		path := filepath.Join(cfg.OutputDir, id+".share")
 		sharePaths[i] = path
 
 		passphrase := cfg.PassphrasePrefix + fmt.Sprintf("%d", i+1)
-		if err := SaveShare(path, id, passphrase, share, outputLen); err != nil {
+		if err := SaveScalarShare(path, id, passphrase, curveType, &shares[i], fingerprint); err != nil {
 			return nil, fmt.Errorf("save share %d: %w", i+1, err)
 		}
 	}
 
-	// 4. Write the public key to disk (unencrypted, it's public).
+	// 6. Write public key (unencrypted, it's public)
 	pkJSON, err := marshalPublicKey(sk.PublicKey)
 	if err != nil {
 		return nil, err
 	}
-	pkPath := filepath.Join(cfg.OutputDir, "publickey.json")
-	if err := os.WriteFile(pkPath, pkJSON, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg.OutputDir, "publickey.json"), pkJSON, 0o644); err != nil {
 		return nil, fmt.Errorf("write public key: %w", err)
 	}
 
-	// 5. Wipe the private key from memory (as best Go allows).
-	// Zeroing sk.X's internal bytes is not straightforward with big.Int,
-	// so we just drop the reference. The GC will collect it eventually.
-	_ = sk
-
-	// 6. Write ceremony metadata (threshold, total, timestamp)
+	// 7. Write ceremony metadata (includes group parameters, so the tally
+	//    service can reconstruct the group from this file alone)
 	meta := CeremonyMetadata{
-		Threshold: cfg.Threshold,
-		Total:     cfg.Total,
-		CreatedAt: time.Now().Unix(),
+		Threshold:        cfg.Threshold,
+		Total:            cfg.Total,
+		KeySizeBits:      cfg.KeySizeBits,
+		CurveType:        curveType,
+		GroupFingerprint: fingerprint,
+		P:                grp.P.String(),
+		Q:                grp.Q.String(),
+		G:                grp.G.String(),
+		CreatedAt:        time.Now().Unix(),
 	}
 	metaJSON, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -122,22 +154,17 @@ func RunTrustedDealer(cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("write ceremony metadata: %w", err)
 	}
 
+	// x is now out of scope. It will be garbage-collected.
+	_ = sk
+
 	return &Result{
 		PublicKey:    &sk.PublicKey,
+		Group:        grp,
 		SharePaths:   sharePaths,
 		KeyholderIDs: keyholderIDs,
 		Threshold:    cfg.Threshold,
 		Total:        cfg.Total,
 	}, nil
-}
-
-// marshalPublicKey serializes an ElGamal public key as JSON.
-func marshalPublicKey(pk elgamal.PublicKey) ([]byte, error) {
-	return json.Marshal(map[string]string{
-		"G": pk.G.String(),
-		"P": pk.P.String(),
-		"Y": pk.Y.String(),
-	})
 }
 
 // LoadPublicKey reads a public key written by RunTrustedDealer.
@@ -152,49 +179,17 @@ func LoadPublicKey(path string) (*elgamal.PublicKey, error) {
 	}
 	g, ok := newBigInt(raw.G)
 	if !ok {
-		return nil, fmt.Errorf("invalid G")
+		return nil, errors.New("invalid G")
 	}
 	p, ok := newBigInt(raw.P)
 	if !ok {
-		return nil, fmt.Errorf("invalid P")
+		return nil, errors.New("invalid P")
 	}
 	y, ok := newBigInt(raw.Y)
 	if !ok {
-		return nil, fmt.Errorf("invalid Y")
+		return nil, errors.New("invalid Y")
 	}
 	return &elgamal.PublicKey{G: g, P: p, Y: y}, nil
-}
-
-/*
-ReconstructPrivateKey loads the given shares and reconstructs the original
-ElGamal private key. Used during the tally ceremony.
-*/
-func ReconstructPrivateKey(sharePaths []string, passphrases []string, outputLen int) (*elgamal.PrivateKey, error) {
-	if len(sharePaths) != len(passphrases) {
-		return nil, fmt.Errorf("shares and passphrases must have same length")
-	}
-	if len(sharePaths) == 0 {
-		return nil, fmt.Errorf("at least one share is required")
-	}
-
-	shares := make([]shamir.Share, len(sharePaths))
-	for i, path := range sharePaths {
-		share, _, err := LoadShare(path, passphrases[i])
-		if err != nil {
-			return nil, fmt.Errorf("load share %d: %w", i, err)
-		}
-		shares[i] = share
-	}
-
-	scalar, err := shamir.CombineScalar(shares, outputLen)
-	if err != nil {
-		return nil, fmt.Errorf("combine scalar: %w", err)
-	}
-
-	return &elgamal.PrivateKey{
-		PublicKey: elgamal.PublicKey{},
-		X:         scalar,
-	}, nil
 }
 
 // LoadCeremonyMetadata reads ceremony.json from the given directory.
@@ -210,7 +205,73 @@ func LoadCeremonyMetadata(dir string) (*CeremonyMetadata, error) {
 	return &meta, nil
 }
 
-// helpers
+// LoadCeremonyGroup reads the safe prime group from the ceremony directory.
+// Group parameters are public, so this is safe to call without passphrases.
+func LoadCeremonyGroup(ceremonyDir string) (*elgamal.SafePrimeGroup, error) {
+	meta, err := LoadCeremonyMetadata(ceremonyDir)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := newBigInt(meta.P)
+	if !ok {
+		return nil, errors.New("invalid P in ceremony metadata")
+	}
+	q, ok := newBigInt(meta.Q)
+	if !ok {
+		return nil, errors.New("invalid Q in ceremony metadata")
+	}
+	g, ok := newBigInt(meta.G)
+	if !ok {
+		return nil, errors.New("invalid G in ceremony metadata")
+	}
+	return &elgamal.SafePrimeGroup{P: p, Q: q, G: g}, nil
+}
+
+// --- temporary bridge for Milestone 5A.1d ---
+//
+// ReconstructScalar combines scalar shares to recover the original private
+// scalar x. This is provided for backward compatibility with the current
+// tally service (which still expects a full private key for ZK proof
+// generation).
+//
+// THIS FUNCTION IS DEPRECATED and will be removed in 5A.1e when the tally
+// service is rewritten to use true threshold decryption with distributed
+// ZK proofs. Do not use it in new code.
+func ReconstructScalar(shares []*shamir_scalar.Share, q *big.Int) (*big.Int, error) {
+	// shamir_scalar.Combine expects []Share (values), but we take
+	// []*Share (pointers) for the ceremony API symmetry with
+	// LoadScalarShare. Dereference here.
+	values := make([]shamir_scalar.Share, len(shares))
+	for i, s := range shares {
+		if s == nil {
+			return nil, fmt.Errorf("nil share at index %d", i)
+		}
+		values[i] = *s
+	}
+	return shamir_scalar.Combine(values, q)
+}
+
+// --- helpers ---
+
+func marshalPublicKey(pk elgamal.PublicKey) ([]byte, error) {
+	return json.Marshal(map[string]string{
+		"G": pk.G.String(),
+		"P": pk.P.String(),
+		"Y": pk.Y.String(),
+	})
+}
+
+// randomScalar returns uniform x in [1, q-1].
+func randomScalar(q *big.Int) (*big.Int, error) {
+	x, err := rand.Int(rand.Reader, q)
+	if err != nil {
+		return nil, err
+	}
+	if x.Sign() == 0 {
+		x.SetInt64(1)
+	}
+	return x, nil
+}
 
 func newBigInt(s string) (*big.Int, bool) {
 	if s == "" {
