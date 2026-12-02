@@ -3,24 +3,30 @@ package thresholdzk
 import (
 	"crypto/rand"
 	"math/big"
+	"os"
 	"testing"
 
 	"github.com/blockchain-voting-system/pkg/crypto/elgamal"
 	"github.com/blockchain-voting-system/pkg/crypto/shamir_scalar"
 )
 
-// testGroup generates a 256-bit safe prime group for tests.
-// Fast enough to generate on every run (< 1s); no caching needed.
+var cachedGroup *elgamal.SafePrimeGroup
+
+func TestMain(m *testing.M) {
+	var err error
+	cachedGroup, err = elgamal.GenerateSafePrimeGroup(512)
+	if err != nil {
+		panic("failed to generate test safe prime: " + err.Error())
+	}
+	if err := cachedGroup.Validate(); err != nil {
+		panic("generated test group is invalid: " + err.Error())
+	}
+	os.Exit(m.Run())
+}
+
 func testGroup(t *testing.T) *elgamal.SafePrimeGroup {
 	t.Helper()
-	grp, err := elgamal.GenerateSafePrimeGroup(256)
-	if err != nil {
-		t.Fatalf("GenerateSafePrimeGroup(256): %v", err)
-	}
-	if err := grp.Validate(); err != nil {
-		t.Fatalf("generated group invalid: %v", err)
-	}
-	return grp
+	return cachedGroup
 }
 
 func randomInRange(t *testing.T, max *big.Int) *big.Int {

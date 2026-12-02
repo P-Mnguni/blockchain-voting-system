@@ -227,30 +227,6 @@ func LoadCeremonyGroup(ceremonyDir string) (*elgamal.SafePrimeGroup, error) {
 	return &elgamal.SafePrimeGroup{P: p, Q: q, G: g}, nil
 }
 
-// --- temporary bridge for Milestone 5A.1d ---
-//
-// ReconstructScalar combines scalar shares to recover the original private
-// scalar x. This is provided for backward compatibility with the current
-// tally service (which still expects a full private key for ZK proof
-// generation).
-//
-// THIS FUNCTION IS DEPRECATED and will be removed in 5A.1e when the tally
-// service is rewritten to use true threshold decryption with distributed
-// ZK proofs. Do not use it in new code.
-func ReconstructScalar(shares []*shamir_scalar.Share, q *big.Int) (*big.Int, error) {
-	// shamir_scalar.Combine expects []Share (values), but we take
-	// []*Share (pointers) for the ceremony API symmetry with
-	// LoadScalarShare. Dereference here.
-	values := make([]shamir_scalar.Share, len(shares))
-	for i, s := range shares {
-		if s == nil {
-			return nil, fmt.Errorf("nil share at index %d", i)
-		}
-		values[i] = *s
-	}
-	return shamir_scalar.Combine(values, q)
-}
-
 // --- helpers ---
 
 func marshalPublicKey(pk elgamal.PublicKey) ([]byte, error) {

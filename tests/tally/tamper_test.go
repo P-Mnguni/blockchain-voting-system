@@ -13,6 +13,7 @@ import (
 	"github.com/blockchain-voting-system/pkg/crypto/shamir_scalar"
 	"github.com/blockchain-voting-system/pkg/crypto/zkproofs"
 	"github.com/blockchain-voting-system/pkg/keyceremony"
+	"github.com/blockchain-voting-system/pkg/tally"
 )
 
 // TestProvisionTamperedElection creates an election where the operator
@@ -75,8 +76,7 @@ func TestProvisionTamperedElection(t *testing.T) {
 	// 6. Compute REAL sums: Alice=3, Bob=2
 	realSums := []int64{3, 2}
 
-	// 7. Reconstruct the private scalar to generate real proofs
-	//    (temporary bridge; full rewrite in 5A.1e)
+	// 7. Load shares and group for distributed proof generation
 	ceremonyDir := CeremonyDir(runID)
 	sharePaths, err := findShares(ceremonyDir)
 	if err != nil {
@@ -90,13 +90,11 @@ func TestProvisionTamperedElection(t *testing.T) {
 		"dev-keyholder-1", "dev-keyholder-2", "dev-keyholder-3",
 	}
 
-	// Load the group parameters
 	grp, err := keyceremony.LoadCeremonyGroup(ceremonyDir)
 	if err != nil {
 		t.Fatalf("load ceremony group: %v", err)
 	}
 
-	// Load the 3 shares
 	scalarShares := make([]*shamir_scalar.Share, len(sharePaths))
 	for i, path := range sharePaths {
 		share, _, _, err := keyceremony.LoadScalarShare(path, passphrases[i])
@@ -106,26 +104,22 @@ func TestProvisionTamperedElection(t *testing.T) {
 		scalarShares[i] = share
 	}
 
-	// Reconstruct x from 3 shares
-	x, err := keyceremony.ReconstructScalar(scalarShares, grp.Q)
+	lambdas, err := tally.ComputeLagrangeCoefficients(scalarShares, grp.Q)
 	if err != nil {
-		t.Fatalf("reconstruct scalar: %v", err)
+		t.Fatalf("compute lagrange coefficients: %v", err)
 	}
 
-	// Build the private key for proof generation
-	sk := &elgamal.PrivateKey{
-		PublicKey: *pubKey,
-		X:         x,
-	}
+	// 8. Generate CORRECT distributed ZK proofs for the real sums
+	realSums = []int64{3, 2}
 
-	// 8. Generate CORRECT ZK proofs for the real sums
 	realProofs := make([]*zkproofs.DecryptionProof, 2)
 	for i := 0; i < 2; i++ {
 		c1, _ := new(big.Int).SetString(encTally.C1s[i], 10)
 		c2, _ := new(big.Int).SetString(encTally.C2s[i], 10)
-		m := new(big.Int).Exp(pubKey.G, big.NewInt(realSums[i]), pubKey.P)
-		proof, err := zkproofs.GenerateDecryptionProof(
-			c1, c2, m, pubKey.Y, pubKey.P, pubKey.G, sk.X,
+		ct := &elgamal.Ciphertext{C1: c1, C2: c2}
+
+		proof, err := tally.GenerateDistributedProof(
+			ct, realSums[i], scalarShares, lambdas, pubKey, grp,
 		)
 		if err != nil {
 			t.Fatalf("generate proof for %s: %v", encTally.Candidates[i], err)

@@ -1,7 +1,6 @@
 package keyceremony
 
 import (
-	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -283,67 +282,6 @@ func TestCeremonyThenThresholdDecryptHomomorphic(t *testing.T) {
 	}
 	if result3 != 3 {
 		t.Errorf("got %d, want 3", result3)
-	}
-}
-
-// --- ReconstructScalar (temporary bridge) ---
-
-func TestReconstructScalar(t *testing.T) {
-	dir := t.TempDir()
-
-	result, err := RunTrustedDealer(testConfig512(dir))
-	if err != nil {
-		t.Fatalf("RunTrustedDealer failed: %v", err)
-	}
-
-	grp := result.Group
-
-	// Load 3 shares
-	shares := make([]*shamir_scalar.Share, 3)
-	for i := 0; i < 3; i++ {
-		passphrase := "test-pass-" + itoa(i+1)
-		share, _, _, err := LoadScalarShare(result.SharePaths[i], passphrase)
-		if err != nil {
-			t.Fatalf("LoadScalarShare[%d]: %v", i, err)
-		}
-		shares[i] = share
-	}
-
-	// Reconstruct x
-	x, err := ReconstructScalar(shares, grp.Q)
-	if err != nil {
-		t.Fatalf("ReconstructScalar failed: %v", err)
-	}
-	if x.Sign() <= 0 {
-		t.Error("reconstructed x is not positive")
-	}
-
-	// Verify: reconstruct should produce a scalar that decrypts correctly
-	sk := &elgamal.PrivateKey{
-		PublicKey: *result.PublicKey,
-		X:         x,
-	}
-	ct, _ := result.PublicKey.EncryptVote(1)
-	plain, err := sk.DecryptVote(ct, 10)
-	if err != nil {
-		t.Fatalf("DecryptVote with reconstructed key: %v", err)
-	}
-	if plain != 1 {
-		t.Errorf("got %d, want 1", plain)
-	}
-
-	// Verify x matches y = g^x mod p
-	expectedY := new(big.Int).Exp(grp.G, x, grp.P)
-	if expectedY.Cmp(result.PublicKey.Y) != 0 {
-		t.Error("reconstructed x does not satisfy y = g^x mod p")
-	}
-}
-
-func TestReconstructScalarRejectsNil(t *testing.T) {
-	q := big.NewInt(1000003)
-	_, err := ReconstructScalar([]*shamir_scalar.Share{nil, nil, nil}, q)
-	if err == nil {
-		t.Error("nil shares should fail")
 	}
 }
 
