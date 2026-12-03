@@ -27,6 +27,8 @@ type Config struct {
 	MaxSum           int64 // optional; defaults to ballotCount
 
 	Fabric fabricclient.Client
+
+	Progress ProgressCallback
 }
 
 // Service orchestrates tally runs.
@@ -50,38 +52,67 @@ func (s *Service) Run(cfg Config) (*Result, error) {
 
 	log.Printf("[tally] starting ceremony for election %q", cfg.ElectionID)
 
-	// 1. Fetch encrypted tally (per-candidate ciphertexts)
+	// Step 1: Fetch encrypted tally
+	emit(cfg.Progress, 1, PhaseFetchElection,
+		"Fetching encrypted ballots from ledger", "started", "")
 	tally, err := fetchEncryptedTally(cfg.Fabric, cfg.ElectionID)
 	if err != nil {
+		emit(cfg.Progress, 1, PhaseFetchElection,
+			"Failed to fetch ballots", "failed", err.Error())
 		return nil, fmt.Errorf("fetch encrypted tally: %w", err)
 	}
 	log.Printf("[tally] fetched tally: %d ballots, %d candidates",
 		tally.BallotCount, len(tally.Candidates))
 
 	if tally.BallotCount == 0 {
+		emit(cfg.Progress, 1, PhaseFetchElection,
+			"No ballots found", "failed", "election has no ballots")
 		return nil, errors.New("election has no ballots")
 	}
 
-	// 2. Load ceremony metadata, group, and public key
+	emit(cfg.Progress, 1, PhaseFetchElection,
+		"Ballots loaded", "done",
+		fmt.Sprintf("%d ballots, %d candidates", tally.BallotCount, len(tally.Candidates)))
+
+	// Step 2: Load ceremony metadata, group, and public key
+	emit(cfg.Progress, 2, PhaseLoadCeremony,
+		"Loading threshold ceremony", "started", "")
 	meta, err := keyceremony.LoadCeremonyMetadata(cfg.CeremonyDir)
 	if err != nil {
+		emit(cfg.Progress, 2, PhaseLoadCeremony,
+			"Failed to load ceremony metadata", "failed", err.Error())
 		return nil, fmt.Errorf("load ceremony metadata: %w", err)
 	}
 	grp, err := keyceremony.LoadCeremonyGroup(cfg.CeremonyDir)
 	if err != nil {
+		emit(cfg.Progress, 2, PhaseLoadCeremony,
+			"Failed to load ceremony group", "failed", err.Error())
 		return nil, fmt.Errorf("load ceremony group: %w", err)
 	}
 	publicKey, err := keyceremony.LoadPublicKey(filepath.Join(cfg.CeremonyDir, "publickey.json"))
 	if err != nil {
+		emit(cfg.Progress, 2, PhaseLoadCeremony,
+			"Failed to load public key", "failed", err.Error())
 		return nil, fmt.Errorf("load public key: %w", err)
 	}
+	emit(cfg.Progress, 2, PhaseLoadCeremony,
+		"Ceremony loaded", "done",
+		fmt.Sprintf("threshold=%d, total=%d, keySize=%d",
+			meta.Threshold, meta.Total, meta.KeySizeBits))
 
-	// 3. Load keyholder shares (no reconstruction)
+	// Step 3: Load keyholder shares (no reconstruction)
+	emit(cfg.Progress, 3, PhaseLoadShares,
+		"Loading keyholder shares", "started", "")
 	sharePaths, err := findShareFiles(cfg.CeremonyDir, meta.Total)
 	if err != nil {
+		emit(cfg.Progress, 3, PhaseLoadShares,
+			"Failed to find shares", "failed", err.Error())
 		return nil, fmt.Errorf("find shares: %w", err)
 	}
 	if len(sharePaths) < meta.Threshold {
+		emit(cfg.Progress, 3, PhaseLoadShares,
+			"Insufficient shares", "failed",
+			fmt.Sprintf("need %d, found %d", meta.Threshold, len(sharePaths)))
 		return nil, fmt.Errorf("need %d shares, found %d", meta.Threshold, len(sharePaths))
 	}
 	sharePaths = sharePaths[:meta.Threshold]
@@ -91,40 +122,67 @@ func (s *Service) Run(cfg Config) (*Result, error) {
 		passphrase := cfg.PassphrasePrefix + keyholderIDFromPath(path)
 		share, _, _, err := keyceremony.LoadScalarShare(path, passphrase)
 		if err != nil {
+			emit(cfg.Progress, 3, PhaseLoadShares,
+				fmt.Sprintf("Failed to load share %d", i), "failed", err.Error())
 			return nil, fmt.Errorf("load share %d: %w", i, err)
 		}
 		shares[i] = share
 	}
 	log.Printf("[tally] loaded %d threshold shares (of %d total)", len(shares), meta.Total)
 
-	// 4. Compute Lagrange coefficients once (same for all candidates)
+	// Build a human-readable list of which keyholders contributed
+	contributorList := make([]string, len(shares))
+	for i, s := range shares {
+		contributorList[i] = "#" + s.ID.String()
+	}
+	emit(cfg.Progress, 3, PhaseLoadShares,
+		"Shares loaded", "done",
+		fmt.Sprintf("%d-of-%d threshold: %s",
+			len(shares), meta.Total, strings.Join(contributorList, ", ")))
+
+	// Step 4: Compute Lagrange coefficients (needed for both decryption and proofs)
+	emit(cfg.Progress, 4, PhasePartialDecrypt,
+		"Performing partial decryptions", "started", "")
 	lambdas, err := ComputeLagrangeCoefficients(shares, grp.Q)
 	if err != nil {
+		emit(cfg.Progress, 4, PhasePartialDecrypt,
+			"Failed to compute Lagrange coefficients", "failed", err.Error())
 		return nil, fmt.Errorf("compute lagrange coefficients: %w", err)
 	}
 
-	// 5. For each candidate: threshold decrypt + distributed proof
+	// Step 5: For each candidate: threshold decrypt + distributed proof
 	maxSum := cfg.MaxSum
 	if maxSum == 0 {
 		maxSum = tally.BallotCount
 	}
 
 	results := make([]CandidateResult, len(tally.Candidates))
+	decryptedSummary := make([]string, 0, len(tally.Candidates))
+
 	for i, candidate := range tally.Candidates {
 		ct, err := parseCiphertext(tally.C1s[i], tally.C2s[i])
 		if err != nil {
+			emit(cfg.Progress, 4, PhasePartialDecrypt,
+				fmt.Sprintf("Failed to parse ciphertext for %s", candidate),
+				"failed", err.Error())
 			return nil, fmt.Errorf("parse ciphertext for %q: %w", candidate, err)
 		}
 
 		// Threshold decryption (no full key)
 		sum, err := ThresholdDecrypt(ct, shares, lambdas, grp, maxSum)
 		if err != nil {
+			emit(cfg.Progress, 4, PhasePartialDecrypt,
+				fmt.Sprintf("Failed to decrypt %s", candidate),
+				"failed", err.Error())
 			return nil, fmt.Errorf("threshold decrypt %q: %w", candidate, err)
 		}
 
 		// Distributed ZK proof (no full key)
 		proof, err := GenerateDistributedProof(ct, sum, shares, lambdas, publicKey, grp)
 		if err != nil {
+			emit(cfg.Progress, 5, PhaseGenerateProofs,
+				fmt.Sprintf("Failed to prove %s", candidate),
+				"failed", err.Error())
 			return nil, fmt.Errorf("generate distributed proof for %q: %w", candidate, err)
 		}
 
@@ -133,20 +191,39 @@ func (s *Service) Run(cfg Config) (*Result, error) {
 			Sum:       sum,
 			Proof:     proof,
 		}
+		decryptedSummary = append(decryptedSummary,
+			fmt.Sprintf("%s=%d", candidate, sum))
 		log.Printf("[tally] candidate %q: sum=%d, distributed proof generated", candidate, sum)
 	}
 
-	// 6. Publish result
+	emit(cfg.Progress, 4, PhasePartialDecrypt,
+		"Decryption complete", "done",
+		strings.Join(decryptedSummary, ", "))
+	emit(cfg.Progress, 5, PhaseGenerateProofs,
+		"Distributed ZK proofs generated", "done",
+		fmt.Sprintf("%d candidates", len(results)))
+
+	// Step 6: Publish result
+	emit(cfg.Progress, 6, PhasePublish,
+		"Publishing tally to ledger", "started", "")
 	result := &Result{
 		ElectionID:       cfg.ElectionID,
 		CandidateResults: results,
 		TotalBallots:     tally.BallotCount,
 	}
 	if err := publishResult(cfg.Fabric, result); err != nil {
+		emit(cfg.Progress, 6, PhasePublish,
+			"Failed to publish", "failed", err.Error())
 		return nil, fmt.Errorf("publish result: %w", err)
 	}
+	emit(cfg.Progress, 6, PhasePublish,
+		"Published", "done", "tx committed to electionchannel")
 	log.Printf("[tally] ceremony complete: %d candidates, %d ballots",
 		len(results), tally.BallotCount)
+
+	emit(cfg.Progress, 6, PhaseComplete,
+		"Tally complete", "done",
+		fmt.Sprintf("%d ballots, %d candidates", tally.BallotCount, len(results)))
 
 	return result, nil
 }
