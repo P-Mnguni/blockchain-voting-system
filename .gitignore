@@ -16,3 +16,6 @@ chaincode-build/
 docs/demo/*.cast
 deployments/fabric/ceremony/
 frozen.log
+.provision.log
+.demo-election-id
+.demo-ceremony-dir

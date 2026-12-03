@@ -1,11 +1,8 @@
 #!/bin/bash
-# Demo: the tally ceremony end-to-end.
+# Demo: the tally ceremony, streaming progress in real time.
 #
-# Usage (host): bash docs/demo/tally-ceremony.sh <election-id> <container-ceremony-dir>
+# Usage (host): bash docs/demo/tally-ceremony.sh <election-id> <ceremony-dir>
 # Run from the repo root: cd ~/blockchain-voting-system
-#
-# Example:
-#   bash docs/demo/tally-ceremony.sh tally-test-XXX /ceremony/e2e-XXX
 set -e
 
 ELECTION_ID="$1"
@@ -13,48 +10,56 @@ CEREMONY_DIR="$2"
 TALLY_URL="${TALLY_URL:-http://localhost:8082}"
 
 if [ -z "$ELECTION_ID" ] || [ -z "$CEREMONY_DIR" ]; then
-  echo "Usage: $0 <election-id> <container-ceremony-dir>"
+  echo "Usage: $0 <election-id> <ceremony-dir>"
+  echo ""
+  echo "  election-id:   e.g. tally-test-1796310000000000000"
+  echo "  ceremony-dir:  e.g. /ceremony/e2e-1796310000000000000"
   exit 1
 fi
 
 clear
-echo "=== Tally Ceremony ==="
-echo "3-of-5 threshold decryption, ZK proofs, published on-chain."
+echo "=== The Tally Ceremony ==="
+echo "Encrypted ballots become a verifiable result — with visible progress."
 echo ""
 sleep 2
 
-echo "Step 1: Ballots on the ledger (encrypted)"
-echo ""
-docker exec fabric-cli peer chaincode query \
-    -C electionchannel -n ballot \
-    -c "{\"Args\":[\"GetEncryptedTally\",\"$ELECTION_ID\"]}" 2>/dev/null \
-    | jq -r '"  ballots: \(.ballotCount)   candidates: \(.candidates | join(", "))"'
-sleep 3
-
-echo ""
-echo "Step 2: Run the ceremony (load 3 shares, decrypt, prove)"
-echo "  ceremony dir: $CEREMONY_DIR"
+echo "\$ tally-service tally --election=$ELECTION_ID --stream"
 echo ""
 sleep 1
 
-curl -s -X POST "$TALLY_URL/tally/$ELECTION_ID" \
+# Stream SSE and pretty-print each progress event
+curl -N -s -X POST "$TALLY_URL/tally/$ELECTION_ID" \
     -H "Content-Type: application/json" \
+    -H "Accept: text/event-stream" \
     -d "{\"ceremonyDir\":\"$CEREMONY_DIR\"}" \
-    | jq -r '"  " + (.candidateResults[] | "  \(.candidate): \(.sum)")'
+    | while IFS= read -r line; do
+        # Skip blank lines and "event:" lines — we only care about "data:"
+        [[ "$line" == data:* ]] || continue
+
+        json="${line#data: }"
+        phase=$(echo "$json" | jq -r '.phase // empty')
+        status=$(echo "$json" | jq -r '.status // empty')
+        step=$(echo "$json" | jq -r '.step // empty')
+        message=$(echo "$json" | jq -r '.message // empty')
+        detail=$(echo "$json" | jq -r '.detail // empty')
+
+        # Only print "done" and "failed" events — skip "started" to reduce noise
+        if [[ "$status" == "done" ]]; then
+            if [[ "$phase" == "complete" ]]; then
+                printf "\n=== TALLY COMPLETE ===\n"
+                printf "%s\n" "$detail"
+            elif [[ -n "$detail" ]]; then
+                printf "[%d/6] %-40s — done  (%s)\n" "$step" "$message" "$detail"
+            else
+                printf "[%d/6] %-40s — done\n" "$step" "$message"
+            fi
+        elif [[ "$status" == "failed" ]]; then
+            printf "[%d/6] %-40s — FAILED (%s)\n" "$step" "$message" "$detail"
+            exit 1
+        fi
+    done
+
 sleep 3
-
 echo ""
-echo "Step 3: Result published on-chain, verifiable by anyone"
-echo ""
-sleep 1
-
-go run ./cmd/verifier tally \
-    --election="$ELECTION_ID" \
-    --msp-id=ElectoralCommissionMSP \
-    --endpoint=localhost:7051 \
-    --hostname=peer0.electoralcommission.example.com \
-    --tls-ca=deployments/fabric/crypto-config/peerOrganizations/electoralcommission.example.com/peers/peer0.electoralcommission.example.com/tls/ca.crt \
-    --cert=deployments/fabric/crypto-config/peerOrganizations/electoralcommission.example.com/users/Admin@electoralcommission.example.com/msp/signcerts/Admin@electoralcommission.example.com-cert.pem \
-    --key=deployments/fabric/crypto-config/peerOrganizations/electoralcommission.example.com/users/Admin@electoralcommission.example.com/msp/keystore/priv_sk
-
-sleep 3
+echo "3-of-5 shares authorized decryption; no single party could decrypt alone."
+sleep 4
